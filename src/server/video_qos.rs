@@ -31,7 +31,8 @@ d. second timeout / TestDelay reply => real fps is the minimum over all users;
 ratio adjust:
 a. user set image quality => update to the maximum ratio of the latest quality
 b. 3 seconds timeout => update ratio according to network delay
-    When network delay < DELAY_THRESHOLD_150MS, increase ratio, max 150kbps;
+    When network delay < DELAY_THRESHOLD_150MS, increase ratio, max 150kbps or 3% of the
+    bitrate, whichever is more;
     When a user calls for a reduction (two bad replies in a row, or a probe still
     out at the second tick past two seconds), decrease ratio by the step that user's
     own delay and confirmation call for, the most conservative step over all users;
@@ -65,6 +66,10 @@ const ADJUST_RATIO_INTERVAL: usize = 3; // Adjust quality ratio every 3 seconds
 const DYNAMIC_SCREEN_THRESHOLD: usize = 2; // Allow increase quality ratio if encode more than 2 times in one second
 const DELAY_THRESHOLD_150MS: u32 = 150; // 150ms is the threshold for good network condition
 const RESTORE_GUARD_SAMPLES: u8 = 5; // A restored level that congests this soon is lowered
+// 150kbps is this share of 5Mbps, more than the desktop encoders send for a preset quality at
+// 1080p. Custom qualities reach several times that, where 150kbps every 3 seconds takes minutes
+// to undo one reduction.
+const MIN_INCREASE_SHARE: f32 = 0.03;
 
 #[derive(Default, Debug, Clone)]
 struct UserDelay {
@@ -798,11 +803,9 @@ impl VideoQoS {
 
         // Limit quality increase rate for better stability
         if let Some(ratio_add_150kbps) = ratio_add_150kbps {
-            if v > ratio_add_150kbps
-                && ratio_add_150kbps > current_ratio
-                && current_ratio >= BR_SPEED
-            {
-                v = ratio_add_150kbps;
+            let limit = ratio_add_150kbps.max(current_ratio * (1.0 + MIN_INCREASE_SHARE));
+            if v > limit && limit > current_ratio && current_ratio >= BR_SPEED {
+                v = limit;
             }
         }
 
@@ -979,6 +982,35 @@ mod tests {
         );
         qos.user_network_delay(1, 10);
         assert_eq!(qos.fps(), FPS, "ordinary recovery can still reach the cap");
+    }
+
+    // One periodic adjustment after clean replies on a changing screen.
+    fn raise_once(mut qos: VideoQoS, ratio: f32, bitrate: u32) -> f32 {
+        qos.abr_config = true;
+        qos.new_display("d".to_owned());
+        qos.set_support_changing_quality("d", true);
+        qos.ratio = ratio;
+        qos.store_bitrate(bitrate);
+        qos.advance_ms(ADJUST_RATIO_INTERVAL as u64 * 1000);
+        qos.update_display_data("d", ADJUST_RATIO_INTERVAL * DYNAMIC_SCREEN_THRESHOLD);
+        qos.ratio
+    }
+
+    #[test]
+    fn bitrate_increase_keeps_its_share_at_a_high_bitrate() {
+        let mut qos = stable_qos();
+        qos.user_image_quality(1, 400 << 8);
+        // Half the target after a reduction; 150kbps more would be a ratio of 4.06.
+        let raised = raise_once(qos, 4.0, 10_000);
+        assert!((raised - 4.12).abs() < 0.001, "{raised}");
+    }
+
+    #[test]
+    fn bitrate_increase_stays_150kbps_at_a_preset_bitrate() {
+        let mut qos = stable_qos();
+        qos.user_image_quality(1, ImageQuality::Balanced.value());
+        let raised = raise_once(qos, BR_SPEED, 2073);
+        assert!((raised - BR_SPEED * 2223.0 / 2073.0).abs() < 0.001, "{raised}");
     }
 
     #[test]
