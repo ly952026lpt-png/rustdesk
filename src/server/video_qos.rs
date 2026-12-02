@@ -51,7 +51,7 @@ delay:
 // Constants
 pub const FPS: u32 = 30;
 pub const MIN_FPS: u32 = 1;
-pub const MAX_FPS: u32 = 120;
+pub const MAX_FPS: u32 = 144;
 pub const INIT_FPS: u32 = 15;
 const MIN_AUTO_FPS: u32 = 5;
 
@@ -1041,6 +1041,15 @@ mod tests {
         assert_eq!(qos.encoder_fps(), 60);
         qos.on_connection_close(1);
         assert_eq!(qos.encoder_fps(), 120);
+    }
+
+    #[test]
+    fn a_viewer_may_ask_for_the_144_fps_of_its_display() {
+        let mut qos = stable_qos();
+        qos.user_custom_fps(1, 144);
+        assert_eq!(qos.encoder_fps(), 144);
+        qos.user_custom_fps(1, 145);
+        assert_eq!(qos.encoder_fps(), 144, "a setting above the limit is not taken");
     }
 
     mod adaptation;

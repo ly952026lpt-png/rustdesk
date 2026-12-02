@@ -120,7 +120,8 @@ customImageQualityWidget(
                     value: fpsValue.value,
                     min: kMinFps,
                     max: kMaxFps,
-                    divisions: ((kMaxFps - kMinFps) / 5).round(),
+                    // Steps of 1: the range to 144 does not divide into steps of 5.
+                    divisions: (kMaxFps - kMinFps).round(),
                     onChanged: setFps == null
                         ? null
                         : (double value) async {
