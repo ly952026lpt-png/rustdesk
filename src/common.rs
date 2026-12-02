@@ -2753,6 +2753,16 @@ pub fn get_kcp_cc_enabled() -> bool {
     config::option2bool(k, &Config::get_option(k))
 }
 
+/// Put `kcp_fec` under the KCP packets of a UDP session.
+///
+/// On unless turned off: a peer without it still gets plain KCP packets, and one with it gets
+/// parity only while it reports loss.
+#[inline]
+pub fn get_kcp_fec_enabled() -> bool {
+    let k = keys::OPTION_ENABLE_KCP_FEC;
+    config::option2bool(k, &Config::get_option(k))
+}
+
 // this crate https://github.com/yoshd/stun-client supports nat type
 async fn stun_ipv6_test(stun_server: String) -> ResultType<(SocketAddr, String)> {
     use stunclient::StunClient;

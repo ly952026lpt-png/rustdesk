@@ -40,6 +40,19 @@ impl KcpStream {
                 config
             }));
         }
+        if crate::get_kcp_fec_enabled() {
+            let cc = crate::get_kcp_cc_enabled();
+            endpoint.set_kcp_config_factory(Box::new(move |conv| {
+                let mut config = kcp_sys::ffi_safe::KcpConfig::new_turbo(conv);
+                // Smaller KCP packets, so that what `kcp_fec` makes of them is no larger than
+                // the datagrams this has always sent and fits the same paths.
+                config.mtu = config.mtu.map(|mtu| mtu - crate::kcp_fec::OVERHEAD as i32);
+                if cc {
+                    config.nc = Some(0);
+                }
+                config
+            }));
+        }
     }
 
     /// How long since a valid packet was last received from the peer, or `None` once the
@@ -135,6 +148,9 @@ impl KcpStream {
         mut output: mpsc::Receiver<KcpPacket>,
         mut stop_receiver: oneshot::Receiver<()>,
     ) {
+        if crate::get_kcp_fec_enabled() {
+            return Self::kcp_io_fec(udp_socket, input, output, stop_receiver).await;
+        }
         let udp = udp_socket.clone();
         tokio::spawn(async move {
             let mut buf = vec![0; 1500];
@@ -177,6 +193,66 @@ impl KcpStream {
                     else => {
                         log::debug!("KCP endpoint input closed");
                         break;
+                    }
+                }
+            }
+        });
+    }
+
+    // `kcp_io` with `kcp_fec` between the KCP endpoint and the socket.
+    async fn kcp_io_fec(
+        udp: Arc<UdpSocket>,
+        input: mpsc::Sender<KcpPacket>,
+        mut output: mpsc::Receiver<KcpPacket>,
+        mut stop_receiver: oneshot::Receiver<()>,
+    ) {
+        tokio::spawn(async move {
+            let mut fec = crate::kcp_fec::Fec::new(std::time::Instant::now());
+            let mut tick = tokio::time::interval(crate::kcp_fec::TICK);
+            let mut buf = vec![0; 1500];
+            let (mut out, mut packets) = (Vec::new(), Vec::new());
+            loop {
+                tokio::select! {
+                    _ = &mut stop_receiver => {
+                        log::debug!("KCP io loop received stop signal");
+                        break;
+                    }
+                    _ = tick.tick() => fec.poll(std::time::Instant::now(), &mut out),
+                    Some(data) = output.recv() => {
+                        // KCP queues what it sends at one time without yielding in between, so
+                        // the rest of it is here already: one group for the parity to cover.
+                        let mut burst = vec![data.inner()];
+                        while burst.len() < crate::kcp_fec::MAX_BURST {
+                            match output.try_recv() {
+                                Ok(data) => burst.push(data.inner()),
+                                Err(_) => break,
+                            }
+                        }
+                        fec.send(&burst, &mut out);
+                    }
+                    result = udp.recv_from(&mut buf) => match result {
+                        Ok((size, _)) => {
+                            fec.recv(&buf[..size], &mut packets, &mut out);
+                            for packet in packets.drain(..) {
+                                if packet.len() >= std::mem::size_of::<KcpPacketHeader>() {
+                                    input.send(BytesMut::from(&packet[..]).into()).await.ok();
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            if let Some(n) = KCP_RECV_ERR_LOG.due() {
+                                log::debug!("KCP recv error x{n} (treated as loss), last: {e}");
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                        }
+                    },
+                }
+                for datagram in out.drain(..) {
+                    if let Err(e) = udp.send(&datagram).await {
+                        if let Some(n) = KCP_SEND_ERR_LOG.due() {
+                            log::debug!("KCP send error x{n} (treated as loss), last: {e}");
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                     }
                 }
             }
