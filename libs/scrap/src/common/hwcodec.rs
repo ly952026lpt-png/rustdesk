@@ -803,6 +803,25 @@ fn encodes_i444(info: &CodecInfo, ctx: &EncodeContext) -> bool {
     })
 }
 
+// The names, among the encoders that are used, of those that pass encodes_i444. The trial comes
+// after the rest of the check, in a thread of its own, and is given a few seconds: a driver that
+// hangs on an input it was not given before costs the 4:4:4 option, not what the check found.
+fn i444_encoders(ram_encode: &[CodecInfo], ctx: EncodeContext) -> Vec<String> {
+    let best = CodecInfo::prioritized(ram_encode.to_vec());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let names: Vec<String> = [best.h264, best.h265]
+            .iter()
+            .flatten()
+            .filter(|info| encodes_i444(info, &ctx))
+            .map(|info| info.name.clone())
+            .collect();
+        tx.send(names).ok();
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap_or_default()
+}
+
 pub fn check_available_hwcodec() -> String {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     hwcodec::common::setup_parent_death_signal();
@@ -827,23 +846,20 @@ pub fn check_available_hwcodec() -> String {
     let vram_string = vram.2;
     #[cfg(not(feature = "vram"))]
     let vram_string = "".to_owned();
-    let ram_encode = Encoder::available_encoders(ctx.clone(), Some(vram_string));
-    let best = CodecInfo::prioritized(ram_encode.clone());
-    let ram_encode_i444 = [best.h264, best.h265]
-        .iter()
-        .flatten()
-        .filter(|info| encodes_i444(info, &ctx))
-        .map(|info| info.name.clone())
-        .collect();
+    let i444_ctx = ctx.clone();
     let c = HwCodecConfig {
-        ram_encode,
-        ram_encode_i444,
+        ram_encode: Encoder::available_encoders(ctx, Some(vram_string)),
+        ram_encode_i444: vec![],
         ram_decode: Decoder::available_decoders(),
         #[cfg(feature = "vram")]
         vram_encode: vram.0,
         #[cfg(feature = "vram")]
         vram_decode: vram.1,
         signature: hwcodec::common::get_gpu_signature(),
+    };
+    let c = HwCodecConfig {
+        ram_encode_i444: i444_encoders(&c.ram_encode, i444_ctx),
+        ..c
     };
     log::debug!("{c:?}");
     serde_json::to_string(&c).unwrap_or_default()
