@@ -3,7 +3,7 @@ use crate::{
     convert::*,
     CodecFormat, EncodeInput, ImageFormat, ImageRgb, Pixfmt, HW_STRIDE_ALIGN,
 };
-use base::message_proto::{EncodedVideoFrame, EncodedVideoFrames, VideoFrame};
+use base::message_proto::{Chroma, EncodedVideoFrame, EncodedVideoFrames, VideoFrame};
 use hbb_common::{
     anyhow::{anyhow, bail, Context},
     bytes::Bytes,
@@ -29,6 +29,9 @@ use hwcodec::{
 mod tests;
 
 const DEFAULT_PIXFMT: AVPixelFormat = AVPixelFormat::AV_PIX_FMT_NV12;
+// The devices take no planar 4:4:4 frame. The encoder is given the captured BGRA and keeps
+// the full chroma when it converts.
+const I444_PIXFMT: AVPixelFormat = AVPixelFormat::AV_PIX_FMT_BGRA;
 pub const DEFAULT_FPS: i32 = 30;
 const DEFAULT_GOP: i32 = i32::MAX;
 const DEFAULT_HW_QUALITY: Quality = Quality_Default;
@@ -61,7 +64,7 @@ pub struct HwRamEncoder {
 }
 
 impl EncoderApi for HwRamEncoder {
-    fn new(cfg: EncoderCfg, _i444: bool) -> ResultType<Self>
+    fn new(cfg: EncoderCfg, i444: bool) -> ResultType<Self>
     where
         Self: Sized,
     {
@@ -77,7 +80,7 @@ impl EncoderApi for HwRamEncoder {
                     mc_name: config.mc_name.clone(),
                     width: config.width as _,
                     height: config.height as _,
-                    pixfmt: DEFAULT_PIXFMT,
+                    pixfmt: if i444 { I444_PIXFMT } else { DEFAULT_PIXFMT },
                     align: HW_STRIDE_ALIGN as _,
                     kbs: bitrate as i32,
                     fps: crate::codec::hw_encoder_fps() as i32,
@@ -147,6 +150,11 @@ impl EncoderApi for HwRamEncoder {
         } else {
             Pixfmt::I420
         };
+        let pixfmt = if self.pixfmt == I444_PIXFMT {
+            Pixfmt::BGRA
+        } else {
+            pixfmt
+        };
         let stride = self
             .encoder
             .linesize
@@ -208,11 +216,20 @@ impl EncoderApi for HwRamEncoder {
     }
 
     fn disable(&self) {
+        if self.pixfmt == I444_PIXFMT {
+            HwCodecConfig::clear_i444();
+            return;
+        }
         HwCodecConfig::clear(false, true);
     }
 }
 
 impl HwRamEncoder {
+    pub fn i444(format: CodecFormat) -> bool {
+        Self::try_get(format)
+            .is_some_and(|c| HwCodecConfig::get().ram_encode_i444.contains(&c.name))
+    }
+
     pub fn try_get(format: CodecFormat) -> Option<CodecInfo> {
         let mut info = None;
         let best = CodecInfo::prioritized(HwCodecConfig::get().ram_encode);
@@ -367,6 +384,29 @@ impl HwRamDecoder {
             }
         }
     }
+
+    // libavcodec's own decoder, the only one that takes a 4:4:4 stream
+    pub fn new_soft(format: CodecFormat) -> ResultType<Self> {
+        let soft = CodecInfo::soft();
+        let info = match format {
+            CodecFormat::H264 => soft.h264,
+            CodecFormat::H265 => soft.h265,
+            _ => None,
+        };
+        let Some(info) = info else {
+            bail!("unsupported format: {:?}", format);
+        };
+        let ctx = DecodeContext {
+            name: info.name.clone(),
+            device_type: info.hwdevice.clone(),
+            thread_count: codec_thread_num(16) as _,
+        };
+        match Decoder::new(ctx) {
+            Ok(decoder) => Ok(HwRamDecoder { decoder, info }),
+            Err(_) => Err(anyhow!(format!("Failed to create decoder"))),
+        }
+    }
+
     pub fn decode<'a>(&'a mut self, data: &[u8]) -> ResultType<Vec<HwRamDecoderImage<'a>>> {
         match self.decoder.decode(data) {
             Ok(v) => Ok(v.iter().map(|f| HwRamDecoderImage { frame: f }).collect()),
@@ -380,6 +420,14 @@ pub struct HwRamDecoderImage<'a> {
 }
 
 impl HwRamDecoderImage<'_> {
+    pub fn chroma(&self) -> Chroma {
+        if self.frame.pixfmt == AVPixelFormat::AV_PIX_FMT_YUV444P {
+            Chroma::I444
+        } else {
+            Chroma::I420
+        }
+    }
+
     // rgb [in/out] fmt and stride must be set in ImageRgb
     pub fn to_fmt(&self, rgb: &mut ImageRgb, i420: &mut Vec<u8>) -> ResultType<()> {
         let frame = self.frame;
@@ -474,6 +522,26 @@ impl HwRamDecoderImage<'_> {
                     height,
                 ));
             }
+            AVPixelFormat::AV_PIX_FMT_YUV444P => {
+                let f = match rgb.fmt() {
+                    ImageFormat::ARGB => I444ToARGB,
+                    ImageFormat::ABGR => I444ToABGR,
+                    _ => bail!("unsupported format: {:?} -> {:?}", frame.pixfmt, rgb.fmt()),
+                };
+                call_yuv!(f(
+                    frame.data[0].as_ptr(),
+                    frame.linesize[0],
+                    frame.data[1].as_ptr(),
+                    frame.linesize[1],
+                    frame.data[2].as_ptr(),
+                    frame.linesize[2],
+                    rgb.raw.as_mut_ptr(),
+                    bytes_per_row as _,
+                    width,
+                    height,
+                ));
+            }
+            _ => bail!("unsupported format: {:?}", frame.pixfmt),
         }
         Ok(())
     }
@@ -498,6 +566,9 @@ pub struct HwCodecConfig {
     pub ram_encode: Vec<CodecInfo>,
     #[serde(default)]
     pub ram_decode: Vec<CodecInfo>,
+    // names of the RAM encoders that passed encodes_i444
+    #[serde(default)]
+    pub ram_encode_i444: Vec<String>,
     #[cfg(feature = "vram")]
     #[serde(default)]
     pub vram_encode: Vec<hwcodec::vram::FeatureContext>,
@@ -670,6 +741,7 @@ impl HwCodecConfig {
                 } else {
                     if encode {
                         c.ram_encode = vec![];
+                        c.ram_encode_i444 = vec![];
                     } else {
                         c.ram_decode = vec![];
                     }
@@ -678,6 +750,57 @@ impl HwCodecConfig {
         }
         crate::codec::Encoder::update(crate::codec::EncodingUpdate::Check);
     }
+
+    // A 4:4:4 encoder that failed leaves the 4:2:0 one usable.
+    pub fn clear_i444() {
+        log::info!("clear hwcodec 4:4:4 config");
+        #[cfg(not(target_os = "android"))]
+        if let Some(c) = CONFIG.lock().unwrap().as_mut() {
+            c.ram_encode_i444 = vec![];
+        }
+        crate::codec::Encoder::update(crate::codec::EncodingUpdate::Check);
+    }
+}
+
+// Whether the encoder turns a BGRA frame into a stream that the software decoder, which is what
+// reads it on the other side, returns as a 4:4:4 picture. Only nvenc is told to keep the chroma.
+fn encodes_i444(info: &CodecInfo, ctx: &EncodeContext) -> bool {
+    let decoder_name = match info.format {
+        DataFormat::H264 => "h264",
+        DataFormat::H265 => "hevc",
+        _ => return false,
+    };
+    if !info.name.contains("nvenc") {
+        return false;
+    }
+    let Ok(mut encoder) = Encoder::new(EncodeContext {
+        name: info.name.clone(),
+        mc_name: info.mc_name.clone(),
+        pixfmt: I444_PIXFMT,
+        ..ctx.clone()
+    }) else {
+        return false;
+    };
+    let bgra = vec![0x80; encoder.length as usize];
+    let Some(data) = encoder
+        .encode(&bgra, 0)
+        .ok()
+        .and_then(|frames| frames.first().map(|f| f.data.clone()))
+    else {
+        return false;
+    };
+    let Ok(mut decoder) = Decoder::new(DecodeContext {
+        name: decoder_name.to_owned(),
+        device_type: hwcodec::ffmpeg::AVHWDeviceType::AV_HWDEVICE_TYPE_NONE,
+        thread_count: 1,
+    }) else {
+        return false;
+    };
+    decoder.decode(&data).is_ok_and(|frames| {
+        frames
+            .iter()
+            .any(|f| f.pixfmt == AVPixelFormat::AV_PIX_FMT_YUV444P)
+    })
 }
 
 pub fn check_available_hwcodec() -> String {
@@ -704,8 +827,17 @@ pub fn check_available_hwcodec() -> String {
     let vram_string = vram.2;
     #[cfg(not(feature = "vram"))]
     let vram_string = "".to_owned();
+    let ram_encode = Encoder::available_encoders(ctx.clone(), Some(vram_string));
+    let best = CodecInfo::prioritized(ram_encode.clone());
+    let ram_encode_i444 = [best.h264, best.h265]
+        .iter()
+        .flatten()
+        .filter(|info| encodes_i444(info, &ctx))
+        .map(|info| info.name.clone())
+        .collect();
     let c = HwCodecConfig {
-        ram_encode: Encoder::available_encoders(ctx, Some(vram_string)),
+        ram_encode,
+        ram_encode_i444,
         ram_decode: Decoder::available_decoders(),
         #[cfg(feature = "vram")]
         vram_encode: vram.0,
@@ -763,4 +895,43 @@ pub fn start_check_process() {
     ONCE.call_once(|| {
         std::thread::spawn(f);
     });
+}
+
+#[cfg(test)]
+mod i444_tests {
+    use super::*;
+
+    #[test]
+    fn yuv444p_picture_keeps_the_colour_of_every_pixel() {
+        // Red and blue in alternate columns, which 4:2:0 cannot hold apart.
+        let (width, height) = (4, 2);
+        let column = |red: u8, blue: u8| -> Vec<u8> {
+            (0..width * height)
+                .map(|i| if i % 2 == 0 { red } else { blue })
+                .collect()
+        };
+        let frame = DecodeFrame {
+            pixfmt: AVPixelFormat::AV_PIX_FMT_YUV444P,
+            width,
+            height,
+            data: vec![column(81, 41), column(90, 240), column(240, 110)],
+            linesize: vec![width; 3],
+            key: true,
+        };
+        let image = HwRamDecoderImage { frame: &frame };
+        assert_eq!(image.chroma(), Chroma::I444);
+        for (fmt, red, blue) in [(ImageFormat::ARGB, 2, 0), (ImageFormat::ABGR, 0, 2)] {
+            let mut rgb = ImageRgb::new(fmt, 1);
+            image.to_fmt(&mut rgb, &mut vec![]).unwrap();
+            for (i, pixel) in rgb.raw.chunks(4).enumerate() {
+                let (bright, dark) = if i % 2 == 0 { (red, blue) } else { (blue, red) };
+                assert!(
+                    pixel[bright] > 250 && pixel[dark] < 5 && pixel[1] < 5,
+                    "{:?} {:?}",
+                    fmt,
+                    pixel
+                );
+            }
+        }
+    }
 }

@@ -560,6 +560,12 @@ impl<T: InvokeUiSession> Session<T> {
         (vp8, av1, h264, h265)
     }
 
+    /// Whether the peer encodes H264 and H265 in 4:4:4 with its hardware encoder.
+    pub fn hw_i444_codecs(&self) -> (bool, bool) {
+        let enc = &self.lc.read().unwrap().supported_encoding;
+        (enc.i444.h264, enc.i444.h265)
+    }
+
     pub fn update_supported_decodings(&self) {
         let msg = self.lc.write().unwrap().update_supported_decodings();
         self.send(Data::Message(msg));

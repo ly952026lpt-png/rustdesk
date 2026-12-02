@@ -161,6 +161,11 @@ impl Encoder {
                 Ok(hw) => Ok(Encoder {
                     codec: Box::new(hw),
                 }),
+                Err(e) if i444 => {
+                    log::error!("new hw 4:4:4 encoder failed: {e:?}");
+                    HwCodecConfig::clear_i444();
+                    Err(e)
+                }
                 Err(e) => {
                     log::error!("new hw encoder failed: {e:?}, clear config");
                     HwCodecConfig::clear(false, true);
@@ -296,6 +301,11 @@ impl Encoder {
         if h265_useable {
             auto_codec = CodecFormat::H265;
         }
+        // The viewers decode hardware 4:4:4 in software, where H264 costs less than H265.
+        #[cfg(feature = "hwcodec")]
+        if h264hw_encoding.is_some() && Self::hw_i444_among(&decodings, CodecFormat::H264) {
+            auto_codec = CodecFormat::H264;
+        }
         if auto_codec == CodecFormat::VP9 || auto_codec == CodecFormat::AV1 {
             let mut system = System::new();
             system.refresh_memory();
@@ -360,6 +370,9 @@ impl Encoder {
         if enable_hwcodec_option() {
             encoding.h264 |= HwRamEncoder::try_get(CodecFormat::H264).is_some();
             encoding.h265 |= HwRamEncoder::try_get(CodecFormat::H265).is_some();
+            let i444 = encoding.i444.mut_or_insert_default();
+            i444.h264 = HwRamEncoder::i444(CodecFormat::H264);
+            i444.h265 = HwRamEncoder::i444(CodecFormat::H265);
         }
         #[cfg(feature = "vram")]
         if enable_vram_option(true) {
@@ -427,11 +440,43 @@ impl Encoder {
             },
             EncoderCfg::AOM(_) => decodings.iter().all(|d| d.1.i444.av1),
             #[cfg(feature = "hwcodec")]
-            EncoderCfg::HWRAM(_) => false,
+            EncoderCfg::HWRAM(hw) => {
+                let format = if hw.name.contains("h264") {
+                    CodecFormat::H264
+                } else {
+                    CodecFormat::H265
+                };
+                Self::hw_i444_among(&decodings, format)
+            }
             #[cfg(feature = "vram")]
             EncoderCfg::VRAM(_) => false,
         };
         prefer_i444 && i444_useable && !decodings.is_empty()
+    }
+
+    // Hardware 4:4:4 comes from the RAM encoder, when every viewer asked for it and can decode it.
+    #[cfg(feature = "hwcodec")]
+    fn hw_i444_among(decodings: &HashMap<i32, SupportedDecoding>, format: CodecFormat) -> bool {
+        Self::all_take_hw_i444(decodings, format) && HwRamEncoder::i444(format)
+    }
+
+    #[cfg(any(feature = "hwcodec", test))]
+    fn all_take_hw_i444(decodings: &HashMap<i32, SupportedDecoding>, format: CodecFormat) -> bool {
+        !decodings.is_empty()
+            && decodings.values().all(|d| {
+                d.prefer_chroma == Chroma::I444.into()
+                    && match format {
+                        CodecFormat::H264 => d.i444.h264,
+                        CodecFormat::H265 => d.i444.h265,
+                        _ => false,
+                    }
+            })
+    }
+
+    #[cfg(feature = "hwcodec")]
+    pub fn hw_i444(format: CodecFormat) -> bool {
+        let decodings = PEER_DECODINGS.lock().unwrap().clone();
+        Self::hw_i444_among(&decodings, format)
     }
 }
 
@@ -509,6 +554,14 @@ impl Decoder {
                 CodecFormat::H265 => decoding.ability_h265 = 0,
                 _ => {}
             }
+        }
+        // A 4:4:4 stream is decoded in software, see use_i444_decoder. The viewers of the other
+        // platforms have not been tried with it.
+        #[cfg(feature = "hwcodec")]
+        if cfg!(any(windows, target_os = "linux")) {
+            let i444 = decoding.i444.mut_or_insert_default();
+            i444.h264 = decoding.ability_h264 > 0;
+            i444.h265 = decoding.ability_h265 > 0;
         }
         decoding
     }
@@ -642,6 +695,66 @@ impl Decoder {
         self.valid
     }
 
+    // Replaces the decoder of an H264 or H265 stream with libavcodec's own, the only one that
+    // takes 4:4:4.
+    pub fn use_i444_decoder(&mut self) {
+        #[cfg(feature = "hwcodec")]
+        if self.format == CodecFormat::H264 || self.format == CodecFormat::H265 {
+            let decoder = match HwRamDecoder::new_soft(self.format) {
+                Ok(decoder) => Some(decoder),
+                Err(e) => {
+                    log::error!("create {:?} 4:4:4 decoder failed: {}", self.format, e);
+                    None
+                }
+            };
+            self.valid = decoder.is_some();
+            #[cfg(feature = "vram")]
+            {
+                self.h264_vram = None;
+                self.h265_vram = None;
+            }
+            if self.format == CodecFormat::H264 {
+                self.h264_ram = decoder;
+            } else {
+                self.h265_ram = decoder;
+            }
+        }
+    }
+
+    // Whether the key frame in `frame` begins a 4:4:4 stream. None when no key frame is there or
+    // it does not begin with its parameter sets.
+    pub fn key_frame_i444(frame: &video_frame::Union) -> Option<bool> {
+        let (frames, h264) = match frame {
+            video_frame::Union::H264s(frames) => (frames, true),
+            video_frame::Union::H265s(frames) => (frames, false),
+            _ => return None,
+        };
+        let data = &frames.frames.iter().find(|f| f.key)?.data;
+        let nals = data
+            .windows(3)
+            .enumerate()
+            .filter(|(_, start)| start[..] == [0, 0, 1])
+            .map(|(i, _)| &data[i + 3..]);
+        // The sequence parameter set is unit 7 in H264 and 33 in H265, and names the profile:
+        // 244 is High 4:4:4 Predictive, 4 the range extensions. The lower units are slices.
+        for nal in nals {
+            if h264 {
+                match nal.first()? & 0x1f {
+                    7 => return Some(*nal.get(1)? == 244),
+                    1..=5 => return None,
+                    _ => {}
+                }
+            } else {
+                match (nal.first()? >> 1) & 0x3f {
+                    33 => return Some(nal.get(3)? & 0x1f == 4),
+                    0..=31 => return None,
+                    _ => {}
+                }
+            }
+        }
+        None
+    }
+
     // rgb [in/out] fmt and stride must be set in ImageRgb
     pub fn handle_video_frame(
         &mut self,
@@ -683,7 +796,13 @@ impl Decoder {
                 }
                 #[cfg(feature = "hwcodec")]
                 if let Some(decoder) = &mut self.h264_ram {
-                    return Decoder::handle_hwram_video_frame(decoder, h264s, rgb, &mut self.i420);
+                    return Decoder::handle_hwram_video_frame(
+                        decoder,
+                        h264s,
+                        rgb,
+                        &mut self.i420,
+                        chroma,
+                    );
                 }
                 Err(anyhow!("don't support h264!"))
             }
@@ -697,7 +816,13 @@ impl Decoder {
                 }
                 #[cfg(feature = "hwcodec")]
                 if let Some(decoder) = &mut self.h265_ram {
-                    return Decoder::handle_hwram_video_frame(decoder, h265s, rgb, &mut self.i420);
+                    return Decoder::handle_hwram_video_frame(
+                        decoder,
+                        h265s,
+                        rgb,
+                        &mut self.i420,
+                        chroma,
+                    );
                 }
                 Err(anyhow!("don't support h265!"))
             }
@@ -784,12 +909,14 @@ impl Decoder {
         frames: &EncodedVideoFrames,
         rgb: &mut ImageRgb,
         i420: &mut Vec<u8>,
+        chroma: &mut Option<Chroma>,
     ) -> ResultType<bool> {
         let mut ret = false;
         for h264 in frames.frames.iter() {
             for image in decoder.decode(&h264.data)? {
                 // TODO: just process the last frame
                 if image.to_fmt(rgb, i420).is_ok() {
+                    *chroma = Some(image.chroma());
                     ret = true;
                 }
             }
@@ -1169,4 +1296,68 @@ pub fn test_av1() {
             );
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn viewer(prefer_chroma: Chroma, h264: bool) -> SupportedDecoding {
+        SupportedDecoding {
+            prefer_chroma: prefer_chroma.into(),
+            i444: Some(CodecAbility {
+                h264,
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn hw_i444_needs_every_viewer_to_ask_for_it_and_decode_it() {
+        let h264 = CodecFormat::H264;
+        let mut viewers = HashMap::new();
+        assert!(!Encoder::all_take_hw_i444(&viewers, h264));
+        viewers.insert(1, viewer(Chroma::I444, true));
+        assert!(Encoder::all_take_hw_i444(&viewers, h264));
+        assert!(!Encoder::all_take_hw_i444(&viewers, CodecFormat::H265));
+        viewers.insert(2, viewer(Chroma::I420, true));
+        assert!(!Encoder::all_take_hw_i444(&viewers, h264));
+        viewers.insert(2, viewer(Chroma::I444, false));
+        assert!(!Encoder::all_take_hw_i444(&viewers, h264));
+    }
+
+    fn key_frame(h264: bool, data: &[u8]) -> video_frame::Union {
+        let frames = EncodedVideoFrames {
+            frames: vec![base::message_proto::EncodedVideoFrame {
+                data: data.to_vec().into(),
+                key: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        if h264 {
+            video_frame::Union::H264s(frames)
+        } else {
+            video_frame::Union::H265s(frames)
+        }
+    }
+
+    #[test]
+    fn key_frame_tells_a_444_stream_by_its_profile() {
+        // As x264 and x265 begin a key frame, up to the profile.
+        let h264 = |profile| key_frame(true, &[0, 0, 0, 1, 0x09, 0x10, 0, 0, 0, 1, 0x67, profile]);
+        assert_eq!(Decoder::key_frame_i444(&h264(244)), Some(true));
+        assert_eq!(Decoder::key_frame_i444(&h264(100)), Some(false));
+        let h265 = |profile| {
+            let aud_vps = [0, 0, 0, 1, 0x46, 0x01, 0x10, 0, 0, 0, 1, 0x40, 0x01, 0x0c, 0x01];
+            let sps = [0, 0, 0, 1, 0x42, 0x01, 0x01, profile];
+            key_frame(false, &[&aud_vps[..], &sps[..]].concat())
+        };
+        assert_eq!(Decoder::key_frame_i444(&h265(4)), Some(true));
+        assert_eq!(Decoder::key_frame_i444(&h265(1)), Some(false));
+        let slice = key_frame(true, &[0, 0, 0, 1, 0x65, 0x88, 0x84, 0x00]);
+        assert_eq!(Decoder::key_frame_i444(&slice), None);
+    }
 }

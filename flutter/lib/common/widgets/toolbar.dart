@@ -1186,8 +1186,21 @@ Future<List<TToggleMenu>> toolbarDisplayToggle(
 
   // 444
   final codec_format = ffi.qualityMonitorModel.data.codecFormat;
+  // With H264 or H265 the peer needs a hardware encoder that keeps the chroma. In auto mode
+  // it changes to whichever of the two has one.
+  var hwI444 = false;
+  if (codec_format == "H264" || codec_format == "H265") {
+    try {
+      final Map codecsJson = jsonDecode(
+          await bind.sessionAlternativeCodecs(sessionId: sessionId));
+      hwI444 = (codecsJson['i444_h264'] ?? false) ||
+          (codecsJson['i444_h265'] ?? false);
+    } catch (e) {
+      debugPrint("Show True color err=$e");
+    }
+  }
   if (versionCmp(pi.version, "1.2.4") >= 0 &&
-      (codec_format == "AV1" || codec_format == "VP9")) {
+      (codec_format == "AV1" || codec_format == "VP9" || hwI444)) {
     final option = 'i444';
     final value =
         bind.sessionGetToggleOptionSync(sessionId: sessionId, arg: option);

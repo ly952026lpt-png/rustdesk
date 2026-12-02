@@ -789,6 +789,12 @@ fn run(vs: VideoService) -> ResultType<()> {
             log::info!("switch due to i444 changed");
             bail!("SWITCH");
         }
+        // The texture encoder has no 4:4:4, the RAM encoder takes over for it.
+        #[cfg(feature = "vram")]
+        if encoder.input_texture() && Encoder::hw_i444(codec_format) {
+            log::info!("switch due to i444 changed");
+            bail!("SWITCH");
+        }
         // The frame rate is fixed when a hardware encoder is created, so a viewer that changes
         // its frame rate setting needs a new one. Deferred like a refresh while VideoToolbox
         // warms up.
@@ -1135,7 +1141,9 @@ fn get_encoder_config(
     match negotiated_codec {
         CodecFormat::H264 | CodecFormat::H265 => {
             #[cfg(feature = "vram")]
-            if let Some(feature) = VRamEncoder::try_get(&c.device(), negotiated_codec) {
+            if let Some(feature) = VRamEncoder::try_get(&c.device(), negotiated_codec)
+                .filter(|_| !Encoder::hw_i444(negotiated_codec))
+            {
                 return EncoderCfg::VRAM(VRamEncoderConfig {
                     device: c.device(),
                     width: c.width,

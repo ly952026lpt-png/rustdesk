@@ -5756,10 +5756,13 @@ impl Connection {
         let Some(usable) = usable else {
             return;
         };
+        // A hardware 4:4:4 encoder may be given up after it has been announced.
+        let i444 = scrap::codec::Encoder::supported_encoding().i444;
         if usable.vp8 != last.vp8
             || usable.av1 != last.av1
             || usable.h264 != last.h264
             || usable.h265 != last.h265
+            || i444 != last.i444
         {
             let mut misc: Misc = Misc::new();
             let supported_encoding = SupportedEncoding {
@@ -5767,6 +5770,7 @@ impl Connection {
                 av1: usable.av1,
                 h264: usable.h264,
                 h265: usable.h265,
+                i444,
                 ..last.clone()
             };
             log::info!("update supported encoding: {:?}", supported_encoding);

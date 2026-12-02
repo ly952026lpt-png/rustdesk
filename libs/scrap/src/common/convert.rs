@@ -191,6 +191,25 @@ pub fn convert_to_yuv(
                 src_height as _,
             ));
         }
+        (crate::Pixfmt::BGRA, crate::Pixfmt::BGRA)
+        | (crate::Pixfmt::RGBA, crate::Pixfmt::BGRA)
+        | (crate::Pixfmt::RGB565LE, crate::Pixfmt::BGRA) => {
+            let dst_stride = dst_fmt.stride[0];
+            dst.resize(align(dst_fmt.h) * align(dst_stride), 0);
+            let f = match src_pixfmt {
+                crate::Pixfmt::BGRA => ARGBCopy,
+                crate::Pixfmt::RGBA => ABGRToARGB,
+                _ => RGB565ToARGB,
+            };
+            call_yuv!(f(
+                src.as_ptr(),
+                src_stride[0] as _,
+                dst.as_mut_ptr(),
+                dst_stride as _,
+                src_width as _,
+                src_height as _,
+            ));
+        }
         _ => {
             bail!(unsupported);
         }
@@ -233,4 +252,32 @@ pub fn convert(captured: &PixelBuffer, pixfmt: crate::Pixfmt, dst: &mut Vec<u8>)
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bgra_is_copied_row_by_row_into_the_encoder_stride() {
+        let (w, h, src_stride, dst_stride) = (6, 3, 6 * 4 + 8, 64);
+        let src: Vec<u8> = (0..src_stride * h).map(|i| i as u8).collect();
+        let captured = PixelBuffer::new(&src, crate::Pixfmt::BGRA, w, h);
+        let fmt = EncodeYuvFormat {
+            pixfmt: crate::Pixfmt::BGRA,
+            w,
+            h,
+            stride: vec![dst_stride],
+            u: 0,
+            v: 0,
+        };
+        let mut dst = vec![];
+        convert_to_yuv(&captured, fmt, &mut dst, &mut vec![]).unwrap();
+        for y in 0..h {
+            assert_eq!(
+                dst[y * dst_stride..][..w * 4],
+                src[y * src_stride..][..w * 4]
+            );
+        }
+    }
 }

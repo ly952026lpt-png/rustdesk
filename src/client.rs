@@ -2649,6 +2649,8 @@ pub struct VideoHandler {
     _display: usize, // useful for debug
     fail_counter: usize,
     first_frame: bool,
+    // The stream is 4:4:4 since its last key frame.
+    i444: bool,
 }
 
 impl VideoHandler {
@@ -2681,6 +2683,7 @@ impl VideoHandler {
             _display,
             fail_counter: 0,
             first_frame: true,
+            i444: false,
         }
     }
 
@@ -2693,7 +2696,12 @@ impl VideoHandler {
         chroma: &mut Option<Chroma>,
     ) -> ResultType<bool> {
         let format = CodecFormat::from(&vf);
-        if format != self.decoder.format() {
+        // A stream changes between 4:2:0 and 4:4:4 at a key frame, where another decoder can
+        // take over.
+        let i444 = vf.union.as_ref().and_then(Decoder::key_frame_i444);
+        let i444 = i444.unwrap_or(self.i444);
+        if format != self.decoder.format() || i444 != self.i444 {
+            self.i444 = i444;
             self.reset(Some(format));
         }
         match &vf.union {
@@ -2749,6 +2757,9 @@ impl VideoHandler {
         let luid = Self::get_adapter_luid();
         let format = format.unwrap_or(self.decoder.format());
         self.decoder = Decoder::new(format, luid);
+        if self.i444 {
+            self.decoder.use_i444_decoder();
+        }
         self.fail_counter = 0;
         self.first_frame = true;
     }
